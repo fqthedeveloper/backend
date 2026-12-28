@@ -1,0 +1,46 @@
+from django.contrib import admin
+
+from .models import (
+    Achievement,
+    Appointment,
+    BlogArticle,
+    BlogCategory,
+    Department,
+    Doctor,
+    DoctorBlockedDate,
+    DoctorSchedule,
+    Enquiry,
+    Facility,
+    GalleryCategory,
+    GalleryItem,
+    HealthPackage,
+    InsuranceProvider,
+    JobApplication,
+    JobVacancy,
+    PackageEnquiry,
+    PatientInfoItem,
+    Testimonial,
+)
+
+for model in [
+    Department,
+    Doctor,
+    DoctorSchedule,
+    DoctorBlockedDate,
+    Appointment,
+    Facility,
+    Achievement,
+    PatientInfoItem,
+    InsuranceProvider,
+    HealthPackage,
+    PackageEnquiry,
+    Testimonial,
+    GalleryCategory,
+    GalleryItem,
+    BlogCategory,
+    BlogArticle,
+    JobVacancy,
+    JobApplication,
+    Enquiry,
+]:
+    admin.site.register(model)
