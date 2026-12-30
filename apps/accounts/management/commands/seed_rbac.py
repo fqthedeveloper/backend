@@ -54,7 +54,7 @@ ROLE_MATRIX = {
     "HOSPITAL_ADMIN": [
         (code, "ALL")
         for code, _, _ in PERMISSIONS
-        if code not in ("patient_portal.config", "careers.resume_download")
+        if code != "careers.resume_download"
     ],
     "RECEPTIONIST": [
         ("dashboard.view", "ALL"),
@@ -65,6 +65,7 @@ ROLE_MATRIX = {
         ("appointments.view", "ALL"),
         ("appointments.manage", "ALL"),
         ("gbp.qr_collect", "ALL"),
+        ("patient_portal.config", "ALL"),
     ],
     "HR_ADMIN": [
         ("dashboard.view", "ALL"),

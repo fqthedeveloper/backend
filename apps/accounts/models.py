@@ -67,6 +67,7 @@ class User(AbstractBaseUser, PermissionsMixin, TimeStampedUUIDModel):
     is_mobile_verified = models.BooleanField(default=False)
 
     full_name = models.CharField(max_length=150, blank=True, default="")
+    profile_photo_url = models.CharField(max_length=500, blank=True, default="")
     account_type = models.CharField(max_length=16, choices=AccountType.choices, default=AccountType.STAFF)
     otp_delivery_policy = models.CharField(
         max_length=24,
@@ -75,6 +76,8 @@ class User(AbstractBaseUser, PermissionsMixin, TimeStampedUUIDModel):
     )
 
     is_active = models.BooleanField(default=True)
+    account_status_reason = models.CharField(max_length=500, blank=True, default="")
+    account_status_changed_at = models.DateTimeField(null=True, blank=True)
     is_staff = models.BooleanField(default=False)  # Controls Django fallback /django-admin/
     mfa_enabled = models.BooleanField(default=False)
 
@@ -290,6 +293,7 @@ class OTPChallenge(TimeStampedUUIDModel):
         DUAL_MFA = "DUAL_MFA", "Step-Up MFA Verification"
         VERIFY_EMAIL = "VERIFY_EMAIL", "Verify Email"
         VERIFY_MOBILE = "VERIFY_MOBILE", "Verify Mobile"
+        VERIFY_PROFILE = "VERIFY_PROFILE", "Verify Profile Email and Mobile"
         RESET = "RESET", "Password Reset"
 
     challenge_group_id = models.UUIDField(db_index=True)

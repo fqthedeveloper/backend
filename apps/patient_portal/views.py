@@ -1,8 +1,12 @@
 from datetime import timedelta
+import secrets
+import string
 
 from django.conf import settings
+from django.core.mail import send_mail
+from django.db import models, transaction
 from django.utils import timezone
-from rest_framework import exceptions, permissions, serializers, status
+from rest_framework import exceptions, generics, permissions, serializers, status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
@@ -11,12 +15,15 @@ from rest_framework_simplejwt.authentication import JWTAuthentication
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from apps.accounts.models import OTPChallenge, normalize_indian_mobile
+from apps.accounts.permissions import HasRBACPermission
+from apps.hospital.serializers import AppointmentPublicSummarySerializer
+from apps.hospital.models import Appointment
 from apps.accounts.otp_service import OTPCooldownError, OTPDeliveryError, create_otp_group, verify_otp_group
 from apps.audit.models import AuditLog
 from apps.audit.services import get_client_ip, log_audit
 from apps.core.models import ConsentRecord
 
-from .models import PatientAccount, PatientHIMSLink
+from .models import PatientAccount, PatientDischargeRecord, PatientHIMSLink
 
 
 class PatientJWTAuthentication(JWTAuthentication):
@@ -62,6 +69,38 @@ def _find_patient(email: str, mobile: str) -> PatientAccount | None:
     return PatientAccount.objects.filter(email=norm_email, mobile=norm_mobile, is_active=True).first()
 
 
+def _create_patient_login_mfa_response(patient: PatientAccount, request):
+    try:
+        group_id, dev_codes = create_otp_group(
+            realm=OTPChallenge.Realm.PATIENT,
+            email=patient.email,
+            mobile=patient.mobile,
+            purpose=OTPChallenge.Purpose.DUAL_MFA,
+            channel_mode="BOTH",
+        )
+    except OTPCooldownError as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_429_TOO_MANY_REQUESTS)
+    except OTPDeliveryError as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+    log_audit(
+        action=AuditLog.Action.OTP_REQUEST,
+        module="patient_portal",
+        request=request,
+        actor_patient_id=patient.id,
+        after_state={"purpose": "DUAL_MFA", "channel_mode": "BOTH"},
+    )
+    payload = {
+        "mfa_required": True,
+        "challenge_group_id": str(group_id),
+        "channels": ["email", "sms"],
+        "detail": "Verification code(s) sent. Complete OTP step to finish sign-in.",
+    }
+    if dev_codes:
+        payload["dev_otp_codes"] = dev_codes
+    return Response(payload)
+
+
 class PatientProfileSerializer(serializers.ModelSerializer):
     hims_links = serializers.SerializerMethodField()
 
@@ -74,6 +113,7 @@ class PatientProfileSerializer(serializers.ModelSerializer):
             "mobile",
             "date_of_birth",
             "gender",
+            "admitted_at",
             "is_email_verified",
             "is_mobile_verified",
             "last_login_at",
@@ -84,14 +124,122 @@ class PatientProfileSerializer(serializers.ModelSerializer):
         return list(obj.hims_links.values("id", "hims_uhid", "verification_status", "verified_at"))
 
 
+class PatientAdminSerializer(serializers.ModelSerializer):
+    password = serializers.CharField(min_length=8, write_only=True, required=False)
+    hims_links = serializers.SerializerMethodField()
+    gender = serializers.ChoiceField(
+        choices=["MALE", "FEMALE", "TRANSGENDER", "OTHER", "NOT_DISCLOSED"],
+        required=False,
+        allow_blank=True,
+    )
+
+    class Meta:
+        model = PatientAccount
+        fields = [
+            "id", "full_name", "email", "mobile", "date_of_birth", "gender",
+            "admitted_at", "password", "is_email_verified", "is_mobile_verified", "is_active",
+            "hims_links", "created_at", "updated_at",
+        ]
+        read_only_fields = ["id", "created_at", "updated_at", "hims_links"]
+
+    def validate_email(self, value):
+        email = value.strip().lower()
+        qs = PatientAccount.objects.filter(email=email)
+        if self.instance:
+            qs = qs.exclude(id=self.instance.id)
+        if qs.exists():
+            raise serializers.ValidationError("An account with this email already exists.")
+        return email
+
+    def validate_mobile(self, value):
+        try:
+            mobile = normalize_indian_mobile(value)
+        except Exception as exc:
+            raise serializers.ValidationError(str(exc))
+        qs = PatientAccount.objects.filter(mobile=mobile)
+        if self.instance:
+            qs = qs.exclude(id=self.instance.id)
+        if qs.exists():
+            raise serializers.ValidationError("An account with this mobile number already exists.")
+        return mobile
+
+    def validate(self, attrs):
+        if self.instance and attrs.get("password") is None:
+            attrs.pop("password", None)
+        return attrs
+
+    def create(self, validated_data):
+        validated_data.pop("password", None)
+        alphabet = string.ascii_letters + string.digits + "!@#$%"
+        password = "".join(secrets.choice(alphabet) for _ in range(14))
+        patient = PatientAccount(**validated_data)
+        patient.set_password(password)
+        patient.save()
+        patient.temporary_password = password
+        return patient
+
+    def update(self, instance, validated_data):
+        password = validated_data.pop("password", None)
+        for key, value in validated_data.items():
+            setattr(instance, key, value)
+        if password:
+            instance.set_password(password)
+        instance.save()
+        return instance
+
+    def get_hims_links(self, obj):
+        return list(obj.hims_links.values("id", "hims_uhid", "verification_status", "verified_at"))
+
+
+class PatientHIMSLinkAdminSerializer(serializers.ModelSerializer):
+    patient_name = serializers.CharField(source="patient_account.full_name", read_only=True)
+    patient_email = serializers.EmailField(source="patient_account.email", read_only=True)
+
+    class Meta:
+        model = PatientHIMSLink
+        fields = [
+            "id", "patient_account", "patient_name", "patient_email", "hims_uhid",
+            "verification_status", "verified_by", "verified_at", "created_at",
+        ]
+        read_only_fields = ["id", "verified_by", "verified_at", "created_at"]
+
+    def validate_hims_uhid(self, value):
+        uhid = value.strip().upper()
+        qs = PatientHIMSLink.objects.filter(hims_uhid=uhid)
+        if self.instance:
+            qs = qs.exclude(id=self.instance.id)
+        if qs.exists():
+            raise serializers.ValidationError("This UHID is already linked to a patient.")
+        return uhid
+
+
+class PatientDischargeAdminSerializer(serializers.ModelSerializer):
+    patient_name = serializers.CharField(source="patient_account.full_name", read_only=True)
+    patient_email = serializers.EmailField(source="patient_account.email", read_only=True)
+
+    class Meta:
+        model = PatientDischargeRecord
+        fields = [
+            "id", "patient_account", "patient_name", "patient_email", "hims_uhid",
+            "discharge_date", "discharge_time", "discharge_type", "summary", "status",
+            "created_by", "created_at", "updated_at",
+        ]
+        read_only_fields = ["id", "created_by", "created_at", "updated_at"]
+
+
 class PatientRegisterSerializer(serializers.Serializer):
     full_name = serializers.CharField(max_length=150)
     email = serializers.EmailField()
     mobile = serializers.CharField(max_length=20)
     date_of_birth = serializers.DateField(required=False, allow_null=True)
-    gender = serializers.CharField(max_length=20, required=False, allow_blank=True)
-    password = serializers.CharField(min_length=8, write_only=True)
+    gender = serializers.ChoiceField(
+        choices=["MALE", "FEMALE", "TRANSGENDER", "OTHER", "NOT_DISCLOSED"],
+        required=False,
+        allow_blank=True,
+    )
+    password = serializers.CharField(min_length=8, write_only=True, required=False)
     consent_granted = serializers.BooleanField()
+    hims_uhid = serializers.CharField(max_length=64, required=False, allow_blank=True)
 
     def validate_consent_granted(self, value):
         if not value:
@@ -148,28 +296,59 @@ class PatientRegisterView(APIView):
         except Exception as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
+        hims_uhid = (ser.validated_data.get("hims_uhid") or "").strip().upper()
         if PatientAccount.objects.filter(email=email).exists():
             return Response({"detail": "An account with this email already exists."}, status=status.HTTP_400_BAD_REQUEST)
         if PatientAccount.objects.filter(mobile=mobile).exists():
             return Response({"detail": "An account with this mobile number already exists."}, status=status.HTTP_400_BAD_REQUEST)
+        if hims_uhid and PatientHIMSLink.objects.filter(hims_uhid=hims_uhid).exists():
+            return Response(
+                {"detail": "This UHID is already linked to another patient account."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-        patient = PatientAccount(
-            full_name=ser.validated_data["full_name"].strip(),
-            email=email,
-            mobile=mobile,
-            date_of_birth=ser.validated_data.get("date_of_birth"),
-            gender=ser.validated_data.get("gender", ""),
-        )
-        patient.set_password(ser.validated_data["password"])
-        patient.save()
+        with transaction.atomic():
+            alphabet = string.ascii_letters + string.digits + "!@#$%"
+            temporary_password = "".join(secrets.choice(alphabet) for _ in range(14))
+            patient = PatientAccount(
+                full_name=ser.validated_data["full_name"].strip(),
+                email=email,
+                mobile=mobile,
+                date_of_birth=ser.validated_data.get("date_of_birth"),
+                gender=ser.validated_data.get("gender", ""),
+            )
+            patient.set_password(temporary_password)
+            patient.save()
 
-        ConsentRecord.objects.create(
-            subject_ref=str(patient.id),
-            consent_type=ConsentRecord.ConsentType.PORTAL,
-            granted=True,
-            ip_address=get_client_ip(request),
-            user_agent=(request.META.get("HTTP_USER_AGENT") or "")[:300],
-        )
+            if hims_uhid:
+                PatientHIMSLink.objects.create(
+                    patient_account=patient,
+                    hims_uhid=hims_uhid,
+                    verification_status=PatientHIMSLink.Status.PENDING,
+                )
+
+            ConsentRecord.objects.create(
+                subject_ref=str(patient.id),
+                consent_type=ConsentRecord.ConsentType.PORTAL,
+                granted=True,
+                ip_address=get_client_ip(request),
+                user_agent=(request.META.get("HTTP_USER_AGENT") or "")[:300],
+            )
+            sent = send_mail(
+                subject="Suyog Hospital — Your Patient Portal password",
+                message=(
+                    f"Hello {patient.full_name},\n\n"
+                    "Your Patient Portal account has been created.\n"
+                    f"Login email: {patient.email}\n"
+                    f"Temporary password: {temporary_password}\n\n"
+                    "Do not share this password with anyone."
+                ),
+                from_email=getattr(settings, "DEFAULT_FROM_EMAIL", "no-reply@suyoghospital.example"),
+                recipient_list=[patient.email],
+                fail_silently=False,
+            )
+            if not sent:
+                raise serializers.ValidationError({"email": "Account could not be created because the temporary password email could not be sent."})
         log_audit(action=AuditLog.Action.CREATE, module="patient_portal", request=request, actor_patient_id=patient.id)
         return Response(_issue_patient_tokens(patient), status=status.HTTP_201_CREATED)
 
@@ -183,13 +362,21 @@ class PatientPasswordLoginView(APIView):
         ser = PatientPasswordLoginSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
         patient = _find_patient(ser.validated_data["email"], ser.validated_data["mobile"])
-        if not patient or (patient.locked_until and patient.locked_until > timezone.now()) or not patient.check_password(ser.validated_data["password"]):
-            if patient:
-                patient.failed_login_count += 1
-                if patient.failed_login_count >= settings.AUTH_LOCKOUT_MAX_FAILURES:
-                    patient.locked_until = timezone.now() + timedelta(minutes=settings.AUTH_LOCKOUT_MINUTES)
-                patient.save(update_fields=["failed_login_count", "locked_until", "updated_at"])
+        if not patient:
             return Response({"detail": "Invalid email, mobile number, or password."}, status=status.HTTP_401_UNAUTHORIZED)
+
+        if (
+            (patient.locked_until and patient.locked_until > timezone.now())
+            or not patient.check_password(ser.validated_data["password"])
+        ):
+            patient.failed_login_count += 1
+            if patient.failed_login_count >= settings.AUTH_LOCKOUT_MAX_FAILURES:
+                patient.locked_until = timezone.now() + timedelta(minutes=settings.AUTH_LOCKOUT_MINUTES)
+            patient.save(update_fields=["failed_login_count", "locked_until", "updated_at"])
+            return _create_patient_login_mfa_response(patient, request)
+
+        if not patient.is_email_verified or not patient.is_mobile_verified:
+            return _create_patient_login_mfa_response(patient, request)
 
         log_audit(action=AuditLog.Action.LOGIN, module="patient_portal", request=request, actor_patient_id=patient.id)
         return Response(_issue_patient_tokens(patient))
@@ -251,11 +438,27 @@ class PatientOTPVerifyView(APIView):
         )
         if not patient:
             return Response({"detail": "Patient account not found."}, status=status.HTTP_404_NOT_FOUND)
-        if "email" in targets:
+        changed = []
+        if "email" in targets and not patient.is_email_verified:
             patient.is_email_verified = True
-        if "sms" in targets:
+            changed.append("is_email_verified")
+        if "sms" in targets and not patient.is_mobile_verified:
             patient.is_mobile_verified = True
-        patient.save(update_fields=["is_email_verified", "is_mobile_verified", "updated_at"])
+            changed.append("is_mobile_verified")
+        if patient.failed_login_count:
+            patient.failed_login_count = 0
+            changed.append("failed_login_count")
+        if patient.locked_until:
+            patient.locked_until = None
+            changed.append("locked_until")
+        if changed:
+            patient.save(update_fields=[*changed, "updated_at"])
+        log_audit(
+            action=AuditLog.Action.LOGIN,
+            module="patient_portal",
+            request=request,
+            actor_patient_id=patient.id,
+        )
         return Response(_issue_patient_tokens(patient))
 
 
@@ -300,3 +503,166 @@ class PatientHIMSLinkRequestView(APIView):
             },
             status=status.HTTP_201_CREATED,
         )
+
+
+class PatientAdminListCreateView(generics.ListCreateAPIView):
+    permission_classes = [HasRBACPermission]
+    required_permission = "patient_portal.config"
+    serializer_class = PatientAdminSerializer
+    queryset = PatientAccount.objects.prefetch_related("hims_links").order_by("full_name", "email")
+
+    def perform_create(self, serializer):
+        with transaction.atomic():
+            patient = serializer.save()
+            temporary_password = getattr(patient, "temporary_password", "")
+            sent = send_mail(
+                subject="Suyog Hospital — Your Patient Portal account",
+                message=(
+                    f"Hello {patient.full_name},\n\n"
+                    "Your Suyog Hospital Patient Portal account has been created.\n"
+                    f"Login email: {patient.email}\n"
+                    f"Temporary password: {temporary_password}\n\n"
+                    "Do not share this password with anyone."
+                ),
+                from_email=getattr(settings, "DEFAULT_FROM_EMAIL", "no-reply@suyoghospital.example"),
+                recipient_list=[patient.email],
+                fail_silently=False,
+            )
+            if not sent:
+                raise serializers.ValidationError({"email": "Patient account could not be created because the temporary password email could not be sent."})
+            log_audit(
+                action=AuditLog.Action.CREATE,
+                module="patient_portal",
+                request=self.request,
+                actor_user=self.request.user,
+                entity_type="PatientAccount",
+                entity_id=patient.id,
+            )
+
+
+class PatientAdminDetailView(generics.RetrieveUpdateAPIView):
+    permission_classes = [HasRBACPermission]
+    required_permission = "patient_portal.config"
+    serializer_class = PatientAdminSerializer
+    queryset = PatientAccount.objects.prefetch_related("hims_links").all()
+
+    def perform_update(self, serializer):
+        patient = serializer.save()
+        log_audit(
+            action=AuditLog.Action.UPDATE,
+            module="patient_portal",
+            request=self.request,
+            actor_user=self.request.user,
+            entity_type="PatientAccount",
+            entity_id=patient.id,
+        )
+
+
+class PatientHIMSLinkAdminListCreateView(generics.ListCreateAPIView):
+    permission_classes = [HasRBACPermission]
+    required_permission = "patient_portal.config"
+    serializer_class = PatientHIMSLinkAdminSerializer
+    queryset = PatientHIMSLink.objects.select_related("patient_account", "verified_by").all()
+
+    def perform_create(self, serializer):
+        status_value = serializer.validated_data.get("verification_status", PatientHIMSLink.Status.PENDING)
+        link = serializer.save(
+            verified_by=self.request.user if status_value == PatientHIMSLink.Status.VERIFIED else None,
+            verified_at=timezone.now() if status_value == PatientHIMSLink.Status.VERIFIED else None,
+        )
+        log_audit(
+            action=AuditLog.Action.CREATE,
+            module="patient_portal",
+            request=self.request,
+            actor_user=self.request.user,
+            entity_type="PatientHIMSLink",
+            entity_id=link.id,
+            after_state={"hims_uhid": link.hims_uhid, "verification_status": link.verification_status},
+        )
+
+
+class PatientHIMSLinkAdminDetailView(generics.RetrieveUpdateAPIView):
+    permission_classes = [HasRBACPermission]
+    required_permission = "patient_portal.config"
+    serializer_class = PatientHIMSLinkAdminSerializer
+    queryset = PatientHIMSLink.objects.select_related("patient_account", "verified_by").all()
+
+    def perform_update(self, serializer):
+        status_value = serializer.validated_data.get("verification_status", serializer.instance.verification_status)
+        link = serializer.save(
+            verified_by=self.request.user if status_value == PatientHIMSLink.Status.VERIFIED else None,
+            verified_at=timezone.now() if status_value == PatientHIMSLink.Status.VERIFIED else None,
+        )
+        log_audit(
+            action=AuditLog.Action.UPDATE,
+            module="patient_portal",
+            request=self.request,
+            actor_user=self.request.user,
+            entity_type="PatientHIMSLink",
+            entity_id=link.id,
+            after_state={"hims_uhid": link.hims_uhid, "verification_status": link.verification_status},
+        )
+
+
+class PatientDischargeAdminListCreateView(generics.ListCreateAPIView):
+    permission_classes = [HasRBACPermission]
+    required_permission = "patient_portal.config"
+    serializer_class = PatientDischargeAdminSerializer
+    queryset = PatientDischargeRecord.objects.select_related("patient_account", "created_by").all()
+
+    def perform_create(self, serializer):
+        record = serializer.save(created_by=self.request.user)
+        log_audit(
+            action=AuditLog.Action.CREATE,
+            module="patient_portal",
+            request=self.request,
+            actor_user=self.request.user,
+            entity_type="PatientDischargeRecord",
+            entity_id=record.id,
+        )
+
+
+class PatientDischargeAdminDetailView(generics.RetrieveUpdateDestroyAPIView):
+    permission_classes = [HasRBACPermission]
+    required_permission = "patient_portal.config"
+    serializer_class = PatientDischargeAdminSerializer
+    queryset = PatientDischargeRecord.objects.select_related("patient_account", "created_by").all()
+
+    def perform_update(self, serializer):
+        record = serializer.save()
+        log_audit(
+            action=AuditLog.Action.UPDATE,
+            module="patient_portal",
+            request=self.request,
+            actor_user=self.request.user,
+            entity_type="PatientDischargeRecord",
+            entity_id=record.id,
+        )
+
+
+class PatientDischargeListView(APIView):
+    authentication_classes = [PatientJWTAuthentication]
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        verified_uhids = PatientHIMSLink.objects.filter(
+            patient_account=request.user,
+            verification_status=PatientHIMSLink.Status.VERIFIED,
+        ).values_list("hims_uhid", flat=True)
+        records = PatientDischargeRecord.objects.filter(
+            patient_account=request.user,
+            hims_uhid__in=verified_uhids,
+            status=PatientDischargeRecord.Status.FINAL,
+        )
+        return Response(PatientDischargeAdminSerializer(records, many=True).data)
+
+
+class PatientAppointmentsListView(APIView):
+    authentication_classes = [PatientJWTAuthentication]
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        appointments = Appointment.objects.filter(
+            models.Q(email__iexact=request.user.email) | models.Q(mobile=request.user.mobile)
+        ).select_related("department", "doctor")
+        return Response(AppointmentPublicSummarySerializer(appointments, many=True).data)

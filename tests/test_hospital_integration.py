@@ -8,6 +8,7 @@ from rest_framework.test import APIClient
 
 from apps.accounts.models import Role, User, UserRole
 from apps.audit.models import AuditLog
+from apps.audit.views import AuditLogSerializer
 from apps.core.models import ConsentRecord, SiteSettings
 from apps.hospital.models import (
     Achievement,
@@ -208,11 +209,55 @@ def test_patient_portal_realm_isolation_and_sitemap():
             "mobile": "9876543299",
             "password": "StrongPassword!123",
             "consent_granted": True,
+            "hims_uhid": "SH-REG-1001",
         },
         format="json",
     )
     assert reg.status_code == 201
+    assert reg.data["patient"]["hims_links"][0]["hims_uhid"] == "SH-REG-1001"
+    assert reg.data["patient"]["hims_links"][0]["verification_status"] == "PENDING"
+
+    patient_audit = AuditLog.objects.filter(actor_patient_id=reg.data["patient"]["id"]).first()
+    assert patient_audit is not None
+    audit_data = AuditLogSerializer(patient_audit).data
+    assert audit_data["actor_patient_name"] == "Test Patient"
+    assert audit_data["actor_patient_email"] == "patient@example.com"
     p_token = reg.data["access"]
+
+    # First password login requires one-time Email + SMS verification.
+    first_login = pub.post(
+        "/api/patient-portal/login/password/",
+        {"email": "patient@example.com", "mobile": "9876543299", "password": "StrongPassword!123"},
+        format="json",
+    )
+    assert first_login.status_code == 200
+    assert first_login.data["mfa_required"] is True
+
+    verified = pub.post(
+        "/api/patient-portal/login/otp/verify/",
+        {
+            "challenge_group_id": first_login.data["challenge_group_id"],
+            "email_otp": first_login.data["dev_otp_codes"]["email"],
+            "mobile_otp": first_login.data["dev_otp_codes"]["sms"],
+        },
+        format="json",
+    )
+    assert verified.status_code == 200
+    assert AuditLog.objects.filter(
+        actor_patient_id=reg.data["patient"]["id"],
+        action=AuditLog.Action.LOGIN,
+        module="patient_portal",
+    ).exists()
+
+    # Subsequent password login succeeds without OTP.
+    next_login = pub.post(
+        "/api/patient-portal/login/password/",
+        {"email": "patient@example.com", "mobile": "9876543299", "password": "StrongPassword!123"},
+        format="json",
+    )
+    assert next_login.status_code == 200
+    assert "access" in next_login.data
+    assert "mfa_required" not in next_login.data
 
     # Patient token works on patient endpoint
     p_client = APIClient()
@@ -232,3 +277,107 @@ def test_patient_portal_realm_isolation_and_sitemap():
     Department.objects.create(name="Cardiology", is_published=True, is_active=True)
     sm = pub.get("/sitemap.xml").content.decode()
     assert "/departments/cardiology" in sm
+
+
+@pytest.mark.django_db
+def test_reception_patient_admin_hims_verification_and_discharge():
+    call_command("seed_rbac")
+    rec_client, _ = _staff_client("rec-patient@audit.test", "9822000811", "RECEPTIONIST")
+    hospital_client, _ = _staff_client("ha-patient@audit.test", "9822000812", "HOSPITAL_ADMIN")
+    super_client, _ = _staff_client("sa-patient@audit.test", "9822000813", "SUPER_ADMIN")
+
+    created = rec_client.post(
+        "/api/patient-portal/admin/patients/",
+        {
+            "full_name": "Admin Created Patient",
+            "email": "admin-created@example.com",
+            "mobile": "9822000814",
+            "password": "StrongPassword!123",
+            "gender": "Female",
+        },
+        format="json",
+    )
+    assert created.status_code == 201
+    patient_id = created.data["id"]
+    assert created.data["hims_links"]
+    assert created.data["hims_links"][0]["verification_status"] == "VERIFIED"
+
+    updated = rec_client.patch(
+        f"/api/patient-portal/admin/patients/{patient_id}/",
+        {"full_name": "Updated Patient Name", "gender": "Other"},
+        format="json",
+    )
+    assert updated.status_code == 200
+    assert updated.data["full_name"] == "Updated Patient Name"
+
+    manual_link = rec_client.post(
+        "/api/patient-portal/admin/hims-links/",
+        {
+            "patient_account": patient_id,
+            "hims_uhid": "SH-MANUAL-1001",
+            "verification_status": "VERIFIED",
+        },
+        format="json",
+    )
+    assert manual_link.status_code == 201
+    assert manual_link.data["verification_status"] == "VERIFIED"
+
+    pending = APIClient().post(
+        "/api/patient-portal/register/",
+        {
+            "full_name": "Pending UHID Patient",
+            "email": "pending-uhid@example.com",
+            "mobile": "9822000815",
+            "password": "StrongPassword!123",
+            "consent_granted": True,
+            "hims_uhid": "SH-PENDING-1001",
+        },
+        format="json",
+    )
+    assert pending.status_code == 201
+    pending_link_id = pending.data["patient"]["hims_links"][0]["id"]
+
+    verify = rec_client.patch(
+        f"/api/patient-portal/admin/hims-links/{pending_link_id}/",
+        {"verification_status": "VERIFIED"},
+        format="json",
+    )
+    assert verify.status_code == 200
+    assert verify.data["verification_status"] == "VERIFIED"
+
+    pending_discharge = rec_client.post(
+        "/api/patient-portal/admin/discharges/",
+        {
+            "patient_account": pending.data["patient"]["id"],
+            "hims_uhid": "SH-PENDING-1001",
+            "discharge_date": "2026-12-27",
+            "discharge_type": "Normal",
+            "summary": "Final discharge instructions.",
+            "status": "FINAL",
+        },
+        format="json",
+    )
+    assert pending_discharge.status_code == 201
+
+    patient_client = APIClient()
+    patient_client.credentials(HTTP_AUTHORIZATION=f"Bearer {pending.data['access']}")
+    patient_discharges = patient_client.get("/api/patient-portal/discharges/")
+    assert patient_discharges.status_code == 200
+    assert patient_discharges.data[0]["hims_uhid"] == "SH-PENDING-1001"
+
+    discharge = rec_client.post(
+        "/api/patient-portal/admin/discharges/",
+        {
+            "patient_account": patient_id,
+            "hims_uhid": "SH-MANUAL-1001",
+            "discharge_date": "2026-12-28",
+            "discharge_type": "Normal",
+            "summary": "Patient discharged with follow-up instructions.",
+            "status": "FINAL",
+        },
+        format="json",
+    )
+    assert discharge.status_code == 201
+
+    assert hospital_client.get("/api/patient-portal/admin/patients/").status_code == 200
+    assert super_client.get("/api/patient-portal/admin/patients/").status_code == 200

@@ -8,6 +8,13 @@ from apps.core.models import TimeStampedUUIDModel
 class PatientAccount(TimeStampedUUIDModel):
     """Strictly isolated Patient Portal identity (Phase 5). Required unique Email + Mobile."""
 
+    class Gender(models.TextChoices):
+        MALE = "MALE", "Male"
+        FEMALE = "FEMALE", "Female"
+        TRANSGENDER = "TRANSGENDER", "Transgender"
+        OTHER = "OTHER", "Other"
+        NOT_DISCLOSED = "NOT_DISCLOSED", "Prefer not to say"
+
     email = models.EmailField(unique=True, db_index=True)
     mobile = models.CharField(max_length=16, unique=True, db_index=True)
     is_email_verified = models.BooleanField(default=False)
@@ -15,7 +22,8 @@ class PatientAccount(TimeStampedUUIDModel):
 
     full_name = models.CharField(max_length=150)
     date_of_birth = models.DateField(null=True, blank=True)
-    gender = models.CharField(max_length=20, blank=True, default="")
+    gender = models.CharField(max_length=20, choices=Gender.choices, blank=True, default="")
+    admitted_at = models.DateTimeField(null=True, blank=True)
     password_hash = models.CharField(max_length=255, blank=True, default="")
     is_active = models.BooleanField(default=True)
     failed_login_count = models.PositiveIntegerField(default=0)
@@ -60,3 +68,32 @@ class PatientHIMSLink(TimeStampedUUIDModel):
 
     class Meta:
         db_table = "patient_portal_hims_link"
+
+
+class PatientDischargeRecord(TimeStampedUUIDModel):
+    class Status(models.TextChoices):
+        DRAFT = "DRAFT", "Draft"
+        FINAL = "FINAL", "Final"
+
+    patient_account = models.ForeignKey(
+        PatientAccount,
+        on_delete=models.CASCADE,
+        related_name="discharge_records",
+    )
+    hims_uhid = models.CharField(max_length=64, db_index=True)
+    discharge_date = models.DateField()
+    discharge_time = models.TimeField(null=True, blank=True)
+    discharge_type = models.CharField(max_length=80, blank=True, default="")
+    summary = models.TextField(blank=True, default="")
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.DRAFT)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="created_patient_discharges",
+    )
+
+    class Meta:
+        db_table = "patient_portal_discharge_record"
+        ordering = ["-discharge_date", "-created_at"]

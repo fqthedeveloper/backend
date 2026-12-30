@@ -71,8 +71,9 @@ def test_all_six_roles_and_34_permissions_matrix():
 
     assert len(super_u.get_effective_permissions()) == 34
     assert "careers.resume_download" not in hosp_u.get_effective_permissions()
-    assert "patient_portal.config" not in hosp_u.get_effective_permissions()
+    assert "patient_portal.config" in hosp_u.get_effective_permissions()
     assert "appointments.manage" in rec_u.get_effective_permissions()
+    assert "patient_portal.config" in rec_u.get_effective_permissions()
     assert "achievements.approve" not in rec_u.get_effective_permissions()
     assert "users.manage" not in rec_u.get_effective_permissions()
     assert "careers.resume_download" in hr_u.get_effective_permissions()

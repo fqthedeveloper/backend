@@ -1,8 +1,11 @@
 from datetime import timedelta
+from pathlib import Path
+import uuid
 
 from django.conf import settings
 from django.utils import timezone
 from rest_framework import generics, permissions, serializers, status
+from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
@@ -96,36 +99,15 @@ def _record_failed_login(user: User | None, request, reason: str):
     )
 
 
-def _create_password_login_mfa_response(user: User, request):
-    try:
-        group_id, dev_codes = create_otp_group(
-            realm=OTPChallenge.Realm.STAFF,
-            email=user.email,
-            mobile=user.mobile,
-            purpose=OTPChallenge.Purpose.DUAL_MFA,
-            channel_mode="BOTH",
-        )
-    except OTPCooldownError as exc:
-        return Response({"detail": str(exc)}, status=status.HTTP_429_TOO_MANY_REQUESTS)
-    except OTPDeliveryError as exc:
-        return Response({"detail": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
-
-    log_audit(
-        action=AuditLog.Action.OTP_REQUEST,
-        module="accounts",
-        request=request,
-        actor_user=user,
-        after_state={"purpose": "DUAL_MFA", "channel_mode": "BOTH"},
+def _create_password_login_mfa_choice_response():
+    return Response(
+        {
+            "mfa_choice_required": True,
+            "channels": ["email", "sms"],
+            "detail": "Choose Email or SMS to receive an OTP and verify your account.",
+        },
+        status=status.HTTP_200_OK,
     )
-    payload = {
-        "mfa_required": True,
-        "challenge_group_id": str(group_id),
-        "channels": ["email", "sms"],
-        "detail": "Verification code(s) sent. Complete OTP step to finish sign-in.",
-    }
-    if dev_codes:
-        payload["dev_otp_codes"] = dev_codes
-    return Response(payload, status=status.HTTP_200_OK)
 
 
 class StaffUserProfileSerializer(serializers.ModelSerializer):
@@ -140,6 +122,7 @@ class StaffUserProfileSerializer(serializers.ModelSerializer):
             "email",
             "mobile",
             "full_name",
+            "profile_photo_url",
             "account_type",
             "is_email_verified",
             "is_mobile_verified",
@@ -169,7 +152,7 @@ class PasswordLoginSerializer(serializers.Serializer):
 class OTPRequestSerializer(serializers.Serializer):
     email = serializers.EmailField()
     mobile = serializers.CharField(max_length=20)
-    channel = serializers.ChoiceField(choices=["EMAIL", "SMS", "BOTH"], default="BOTH")
+    channel = serializers.ChoiceField(choices=["EMAIL", "SMS"], default="EMAIL")
 
 
 class OTPVerifySerializer(serializers.Serializer):
@@ -198,13 +181,25 @@ class StaffPasswordLoginView(APIView):
                 status=status.HTTP_401_UNAUTHORIZED,
             )
 
-        if user.is_locked() or not user.check_password(ser.validated_data["password"]):
-            _record_failed_login(user, request, "Invalid credentials or account locked")
-            return _create_password_login_mfa_response(user, request)
+        if user.is_locked():
+            if not user.check_password(ser.validated_data["password"]):
+                _record_failed_login(user, request, "Account locked; invalid password")
+            return _create_password_login_mfa_choice_response()
 
-        # OTP is a first-time verification step, not a repeated login requirement.
-        if not user.is_email_verified or not user.is_mobile_verified:
-            return _create_password_login_mfa_response(user, request)
+        if not user.check_password(ser.validated_data["password"]):
+            _record_failed_login(user, request, "Invalid credentials or account locked")
+            user.refresh_from_db(fields=["failed_login_count", "locked_until"])
+            if user.failed_login_count >= settings.AUTH_LOCKOUT_MAX_FAILURES:
+                return _create_password_login_mfa_choice_response()
+            return Response(
+                {
+                    "detail": (
+                        f"Incorrect password. "
+                        f"{settings.AUTH_LOCKOUT_MAX_FAILURES - user.failed_login_count} attempt(s) remaining."
+                    )
+                },
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
 
         tokens = _issue_staff_tokens(user, request, request.META.get("HTTP_USER_AGENT", ""))
         log_audit(action=AuditLog.Action.LOGIN, module="accounts", request=request, actor_user=user)
@@ -220,19 +215,20 @@ class StaffOTPRequestView(APIView):
         ser = OTPRequestSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
         user = _find_staff_user(ser.validated_data["email"], ser.validated_data["mobile"])
-        if not user or user.is_locked():
+        if not user:
             # Anti-enumeration generic response
             return Response(
                 {"detail": "If account details match an active account, OTP code(s) have been dispatched."},
                 status=status.HTTP_200_OK,
             )
+        channel_mode = ser.validated_data["channel"]
         try:
             group_id, dev_codes = create_otp_group(
                 realm=OTPChallenge.Realm.STAFF,
                 email=user.email,
                 mobile=user.mobile,
                 purpose=OTPChallenge.Purpose.LOGIN,
-                channel_mode=ser.validated_data["channel"],
+                channel_mode=channel_mode,
             )
         except OTPCooldownError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_429_TOO_MANY_REQUESTS)
@@ -243,14 +239,14 @@ class StaffOTPRequestView(APIView):
             module="accounts",
             request=request,
             actor_user=user,
-            after_state={"purpose": "LOGIN", "channel": ser.validated_data["channel"]},
+            after_state={"purpose": "LOGIN", "channel": channel_mode},
         )
         payload = {
             "challenge_group_id": str(group_id),
             "channels": (
                 ["email", "sms"]
-                if ser.validated_data["channel"] == "BOTH"
-                else [ser.validated_data["channel"].lower()]
+                if channel_mode == "BOTH"
+                else [channel_mode.lower()]
             ),
             "detail": "If account details match an active account, OTP code(s) have been dispatched.",
         }
@@ -340,6 +336,164 @@ class StaffMeView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
+        return Response(StaffUserProfileSerializer(request.user).data)
+
+    def patch(self, request):
+        full_name = request.data.get("full_name")
+        profile_photo_url = request.data.get("profile_photo_url")
+        current_password = request.data.get("current_password")
+        new_password = request.data.get("new_password")
+
+        if full_name is not None:
+            full_name = str(full_name).strip()
+            if len(full_name) < 2:
+                return Response({"detail": "Full name must contain at least 2 characters."}, status=status.HTTP_400_BAD_REQUEST)
+            request.user.full_name = full_name
+
+        if profile_photo_url is not None:
+            url = str(profile_photo_url).strip()
+            low = url.lower()
+            if url and not (low.startswith("http://") or low.startswith("https://") or url.startswith("/")):
+                return Response({"detail": "Profile photo URL is invalid."}, status=status.HTTP_400_BAD_REQUEST)
+            request.user.profile_photo_url = url
+
+        if current_password or new_password:
+            if not current_password or not new_password:
+                return Response({"detail": "Current password and new password are required."}, status=status.HTTP_400_BAD_REQUEST)
+            if not request.user.check_password(current_password):
+                return Response({"detail": "Current password is incorrect."}, status=status.HTTP_400_BAD_REQUEST)
+            if len(new_password) < 8:
+                return Response({"detail": "New password must contain at least 8 characters."}, status=status.HTTP_400_BAD_REQUEST)
+            request.user.set_password(new_password)
+            request.user.last_password_change = timezone.now()
+            UserSession.objects.filter(user=request.user, revoked_at__isnull=True).update(revoked_at=timezone.now())
+
+        request.user.save()
+        return Response(StaffUserProfileSerializer(request.user).data)
+
+
+class StaffProfilePhotoUploadView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+    parser_classes = [MultiPartParser, FormParser]
+
+    def post(self, request):
+        from PIL import Image, UnidentifiedImageError
+
+        file_obj = request.FILES.get("file")
+        if not file_obj:
+            return Response({"detail": "No file uploaded."}, status=status.HTTP_400_BAD_REQUEST)
+        ext = Path(file_obj.name).suffix.lower()
+        if ext not in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
+            return Response({"detail": "Only PNG, JPG, JPEG, WEBP, or GIF images are allowed."}, status=status.HTTP_400_BAD_REQUEST)
+        if file_obj.size > 5 * 1024 * 1024:
+            return Response({"detail": "Image file must be 5 MB or smaller."}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            file_obj.seek(0)
+            with Image.open(file_obj) as img:
+                img.verify()
+            file_obj.seek(0)
+        except (UnidentifiedImageError, OSError, SyntaxError):
+            return Response({"detail": "Uploaded file is not a valid image."}, status=status.HTTP_400_BAD_REQUEST)
+
+        upload_dir = Path(settings.MEDIA_ROOT) / "uploads"
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        filename = f"{uuid.uuid4().hex}{ext}"
+        with open(upload_dir / filename, "wb") as dest:
+            for chunk in file_obj.chunks():
+                dest.write(chunk)
+        return Response({"url": f"{settings.MEDIA_URL}uploads/{filename}"}, status=status.HTTP_201_CREATED)
+
+
+class StaffProfileIdentityRequestSerializer(serializers.Serializer):
+    email = serializers.EmailField(required=False)
+    mobile = serializers.CharField(max_length=20, required=False)
+
+
+class StaffProfileIdentityRequestView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "otp_request"
+
+    def post(self, request):
+        ser = StaffProfileIdentityRequestSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        email = ser.validated_data.get("email", "").strip().lower()
+        mobile = ser.validated_data.get("mobile", "")
+        if not email and not mobile:
+            return Response({"detail": "Enter a new email or mobile number."}, status=status.HTTP_400_BAD_REQUEST)
+
+        if email:
+            email = email
+            if User.objects.exclude(pk=request.user.pk).filter(email=email).exists():
+                return Response({"detail": "This email is already used by another account."}, status=status.HTTP_400_BAD_REQUEST)
+        if mobile:
+            try:
+                mobile = normalize_indian_mobile(mobile)
+            except Exception as exc:
+                return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            if User.objects.exclude(pk=request.user.pk).filter(mobile=mobile).exists():
+                return Response({"detail": "This mobile number is already used by another account."}, status=status.HTTP_400_BAD_REQUEST)
+
+        channel_mode = "EMAIL" if email and not mobile else "SMS" if mobile and not email else "BOTH"
+        try:
+            group_id, dev_codes = create_otp_group(
+                realm=OTPChallenge.Realm.STAFF,
+                email=email or request.user.email,
+                mobile=mobile or request.user.mobile,
+                purpose=OTPChallenge.Purpose.VERIFY_PROFILE,
+                channel_mode=channel_mode,
+                enforce_cooldown=False,
+            )
+        except OTPCooldownError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_429_TOO_MANY_REQUESTS)
+        except OTPDeliveryError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+        payload = {
+            "challenge_group_id": str(group_id),
+            "channels": ["email"] if channel_mode == "EMAIL" else ["sms"] if channel_mode == "SMS" else ["email", "sms"],
+            "detail": "Verification OTP dispatched to the new email/mobile.",
+        }
+        if dev_codes:
+            payload["dev_otp_codes"] = dev_codes
+        return Response(payload, status=status.HTTP_200_OK)
+
+
+class StaffProfileIdentityVerifyView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        ser = OTPVerifySerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        ok, err, targets = verify_otp_group(
+            challenge_group_id=ser.validated_data["challenge_group_id"],
+            realm=OTPChallenge.Realm.STAFF,
+            email_otp=ser.validated_data.get("email_otp", ""),
+            mobile_otp=ser.validated_data.get("mobile_otp", ""),
+        )
+        if not ok:
+            return Response({"detail": err}, status=status.HTTP_400_BAD_REQUEST)
+
+        if "email" in targets:
+            new_email = targets["email"]
+            if User.objects.exclude(pk=request.user.pk).filter(email=new_email).exists():
+                return Response({"detail": "This email is already used by another account."}, status=status.HTTP_400_BAD_REQUEST)
+            request.user.email = new_email
+            request.user.is_email_verified = True
+        if "sms" in targets:
+            new_mobile = targets["sms"]
+            if User.objects.exclude(pk=request.user.pk).filter(mobile=new_mobile).exists():
+                return Response({"detail": "This mobile number is already used by another account."}, status=status.HTTP_400_BAD_REQUEST)
+            request.user.mobile = new_mobile
+            request.user.is_mobile_verified = True
+        request.user.save()
+        log_audit(
+            action=AuditLog.Action.OTP_VERIFY,
+            module="accounts",
+            request=request,
+            actor_user=request.user,
+            after_state={"purpose": "VERIFY_PROFILE"},
+        )
         return Response(StaffUserProfileSerializer(request.user).data)
 
 
@@ -439,13 +593,14 @@ class StaffPasswordResetRequestView(APIView):
                 {"detail": "If account details match an active account, reset OTP code(s) have been dispatched."},
                 status=status.HTTP_200_OK,
             )
+        channel_mode = ser.validated_data["channel"]
         try:
             group_id, dev_codes = create_otp_group(
                 realm=OTPChallenge.Realm.STAFF,
                 email=user.email,
                 mobile=user.mobile,
                 purpose=OTPChallenge.Purpose.RESET,
-                channel_mode=ser.validated_data["channel"],
+                channel_mode=channel_mode,
             )
         except OTPCooldownError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_429_TOO_MANY_REQUESTS)
@@ -456,14 +611,14 @@ class StaffPasswordResetRequestView(APIView):
             module="accounts",
             request=request,
             actor_user=user,
-            after_state={"purpose": "RESET", "channel": ser.validated_data["channel"]},
+            after_state={"purpose": "RESET", "channel": channel_mode},
         )
         payload = {
             "challenge_group_id": str(group_id),
             "channels": (
                 ["email", "sms"]
-                if ser.validated_data["channel"] == "BOTH"
-                else [ser.validated_data["channel"].lower()]
+                if channel_mode == "BOTH"
+                else [channel_mode.lower()]
             ),
             "detail": "If account details match an active account, reset OTP code(s) have been dispatched.",
         }
@@ -486,6 +641,8 @@ class StaffUserAdminSerializer(serializers.ModelSerializer):
             "full_name",
             "account_type",
             "is_active",
+            "account_status_reason",
+            "account_status_changed_at",
             "is_email_verified",
             "is_mobile_verified",
             "mfa_enabled",
@@ -496,7 +653,7 @@ class StaffUserAdminSerializer(serializers.ModelSerializer):
             "role_codes",
             "password",
         ]
-        read_only_fields = ["id", "last_login", "created_at"]
+        read_only_fields = ["id", "last_login", "created_at", "account_status_changed_at"]
 
     def get_roles(self, obj):
         return list(obj.get_active_roles().values("code", "name"))
@@ -526,6 +683,17 @@ class StaffUserAdminSerializer(serializers.ModelSerializer):
         if role_codes is not None and "SUPER_ADMIN" in role_codes and not actor.is_superuser:
             raise PermissionDenied("Only a Superuser can assign the SUPER_ADMIN role.")
         password = validated_data.pop("password", None)
+        status_reason = validated_data.pop("account_status_reason", None)
+        if "is_active" in validated_data:
+            if validated_data["is_active"] is False and not status_reason:
+                raise serializers.ValidationError({"account_status_reason": "A reason is required to disable a staff account."})
+            if validated_data["is_active"] is True:
+                instance.account_status_reason = ""
+            elif status_reason is not None:
+                instance.account_status_reason = str(status_reason).strip()
+            instance.account_status_changed_at = timezone.now()
+            if not validated_data["is_active"]:
+                UserSession.objects.filter(user=instance, revoked_at__isnull=True).update(revoked_at=timezone.now())
         if "mobile" in validated_data:
             validated_data["mobile"] = normalize_indian_mobile(validated_data["mobile"])
         for attr, val in validated_data.items():
@@ -571,7 +739,7 @@ class StaffUserListCreateView(generics.ListCreateAPIView):
         )
 
 
-class StaffUserDetailView(generics.RetrieveUpdateAPIView):
+class StaffUserDetailView(generics.RetrieveUpdateDestroyAPIView):
     queryset = User.objects.all()
     serializer_class = StaffUserAdminSerializer
     permission_classes = [HasRBACPermission]
@@ -586,4 +754,24 @@ class StaffUserDetailView(generics.RetrieveUpdateAPIView):
             entity_type="User",
             entity_id=str(user.pk),
             after_state={"email": user.email, "is_active": user.is_active},
+        )
+
+    def perform_destroy(self, instance):
+        if instance.pk == self.request.user.pk:
+            raise PermissionDenied("You cannot delete your own account.")
+        if instance.is_superuser:
+            raise PermissionDenied("Only a Superuser account can be managed through protected account operations.")
+        reason = str(self.request.data.get("reason", "")).strip()
+        if len(reason) < 5:
+            raise serializers.ValidationError({"reason": "A deletion reason of at least 5 characters is required."})
+        eid = str(instance.pk)
+        email = instance.email
+        instance.delete()
+        log_audit(
+            action=AuditLog.Action.DELETE,
+            module="accounts",
+            request=self.request,
+            entity_type="User",
+            entity_id=eid,
+            after_state={"email": email, "reason": reason},
         )

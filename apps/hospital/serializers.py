@@ -1,4 +1,10 @@
+import secrets
+import string
+
 from rest_framework import serializers
+from rest_framework.exceptions import ValidationError
+
+from apps.accounts.models import Role, User, UserRole
 
 from apps.accounts.models import normalize_indian_mobile
 
@@ -9,6 +15,7 @@ from .models import (
     BlogCategory,
     Department,
     Doctor,
+    DoctorAvailabilityRequest,
     DoctorBlockedDate,
     DoctorSchedule,
     Enquiry,
@@ -107,11 +114,58 @@ class DoctorScheduleSerializer(serializers.ModelSerializer):
             "is_active",
         ]
 
+    def validate(self, attrs):
+        start_time = attrs.get("start_time", getattr(self.instance, "start_time", None))
+        end_time = attrs.get("end_time", getattr(self.instance, "end_time", None))
+        duration = attrs.get("slot_duration_minutes", getattr(self.instance, "slot_duration_minutes", 15))
+        if start_time and end_time and end_time <= start_time:
+            raise serializers.ValidationError({"end_time": "End time must be after start time."})
+        if duration < 5:
+            raise serializers.ValidationError({"slot_duration_minutes": "Consultation duration must be at least 5 minutes."})
+        if duration > 240:
+            raise serializers.ValidationError({"slot_duration_minutes": "Consultation duration cannot exceed 240 minutes."})
+        if start_time and end_time:
+            from datetime import datetime
+            start = datetime.combine(datetime.today().date(), start_time)
+            end = datetime.combine(datetime.today().date(), end_time)
+            if (end - start).total_seconds() / 60 < duration:
+                raise serializers.ValidationError({"slot_duration_minutes": "Consultation duration is longer than the schedule window."})
+        return attrs
+
 
 class DoctorBlockedDateSerializer(serializers.ModelSerializer):
     class Meta:
         model = DoctorBlockedDate
         fields = ["id", "doctor", "blocked_date", "reason", "created_at"]
+
+
+class DoctorAvailabilityRequestSerializer(serializers.ModelSerializer):
+    doctor_name = serializers.CharField(source="doctor.full_name", read_only=True, default="")
+
+    class Meta:
+        model = DoctorAvailabilityRequest
+        fields = [
+            "id",
+            "doctor",
+            "doctor_name",
+            "request_type",
+            "start_date",
+            "end_date",
+            "reason",
+            "status",
+            "admin_notes",
+            "reviewed_by",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = ["reviewed_by", "created_at", "updated_at"]
+
+    def validate(self, attrs):
+        start_date = attrs.get("start_date", getattr(self.instance, "start_date", None))
+        end_date = attrs.get("end_date", getattr(self.instance, "end_date", None))
+        if start_date and end_date and end_date < start_date:
+            raise serializers.ValidationError({"end_date": "End date cannot be before start date."})
+        return attrs
 
 
 class DoctorPublicSerializer(serializers.ModelSerializer):
@@ -149,6 +203,11 @@ class DoctorPublicSerializer(serializers.ModelSerializer):
 
 class DoctorAdminSerializer(serializers.ModelSerializer):
     department_name = serializers.CharField(source="department.name", read_only=True, default="")
+    login_email = serializers.EmailField(write_only=True, required=False)
+    login_mobile = serializers.CharField(write_only=True, required=False)
+    account_login_id = serializers.EmailField(read_only=True)
+    account_status = serializers.CharField(read_only=True)
+    temporary_password = serializers.CharField(read_only=True)
 
     class Meta:
         model = Doctor
@@ -157,6 +216,83 @@ class DoctorAdminSerializer(serializers.ModelSerializer):
 
     def validate_photo_url(self, value):
         return _validate_safe_url(value)
+
+    def validate(self, attrs):
+        if not getattr(self, "instance", None):
+            if not attrs.get("login_email"):
+                raise ValidationError({"login_email": "Official login email is required for a doctor account."})
+            if not attrs.get("login_mobile"):
+                raise ValidationError({"login_mobile": "Mobile number is required for a doctor account."})
+        return attrs
+
+    def create(self, validated_data):
+        login_email = validated_data.pop("login_email").strip().lower()
+        login_mobile = validated_data.pop("login_mobile")
+
+        if User.objects.filter(email=login_email).exists():
+            raise ValidationError({"login_email": "This email already belongs to another account."})
+        if User.objects.filter(mobile=normalize_indian_mobile(login_mobile)).exists():
+            raise ValidationError({"login_mobile": "This mobile number already belongs to another account."})
+
+        alphabet = string.ascii_letters + string.digits
+        temporary_password = "".join(secrets.choice(alphabet) for _ in range(14))
+        user = User.objects.create_user(
+            email=login_email,
+            mobile=login_mobile,
+            full_name=validated_data.get("full_name", ""),
+            password=temporary_password,
+            account_type=User.AccountType.STAFF,
+            otp_delivery_policy=User.OTPDeliveryPolicy.BOTH,
+        )
+        doctor_role = Role.objects.filter(code="DOCTOR", is_active=True).first()
+        if doctor_role:
+            UserRole.objects.create(
+                user=user,
+                role=doctor_role,
+                is_primary=True,
+                assigned_by=self.context["request"].user,
+            )
+
+        validated_data["user_account"] = user
+        doctor = super().create(validated_data)
+        doctor.temporary_password = temporary_password
+        doctor.account_login_id = login_email
+        doctor.account_status = "CREATED"
+        return doctor
+
+    def update(self, instance, validated_data):
+        login_email = validated_data.pop("login_email", None)
+        login_mobile = validated_data.pop("login_mobile", None)
+
+        instance = super().update(instance, validated_data)
+        user = instance.user_account
+        if login_email or login_mobile:
+            if not user:
+                raise ValidationError({"login_email": "This doctor has no linked login account."})
+            if login_email:
+                login_email = login_email.strip().lower()
+                if User.objects.exclude(pk=user.pk).filter(email=login_email).exists():
+                    raise ValidationError({"login_email": "This email already belongs to another account."})
+                user.email = login_email
+            if login_mobile:
+                login_mobile = normalize_indian_mobile(login_mobile)
+                if User.objects.exclude(pk=user.pk).filter(mobile=login_mobile).exists():
+                    raise ValidationError({"login_mobile": "This mobile number already belongs to another account."})
+                user.mobile = login_mobile
+            user.save()
+
+        instance.account_login_id = instance.user_account.email if instance.user_account else ""
+        instance.account_status = "ACTIVE" if instance.user_account and instance.user_account.is_active else "NOT_CREATED"
+        return instance
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        data["account_login_id"] = instance.user_account.email if instance.user_account else ""
+        data["account_status"] = (
+            "ACTIVE" if instance.user_account and instance.user_account.is_active else "NOT_CREATED"
+        )
+        data["temporary_password"] = getattr(instance, "temporary_password", "")
+        return data
 
 
 class AppointmentPublicCreateSerializer(serializers.ModelSerializer):

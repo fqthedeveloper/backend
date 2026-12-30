@@ -19,6 +19,7 @@ class PublicSiteSettingsSerializer(serializers.ModelSerializer):
             "emergency_phone",
             "whatsapp_number",
             "official_email",
+            "hospital_image_url",
             "google_maps_embed_url",
             "google_review_url",
             "working_hours_text",

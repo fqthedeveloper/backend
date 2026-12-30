@@ -27,6 +27,7 @@ class SiteSettings(TimeStampedUUIDModel):
     emergency_phone = models.CharField(max_length=20, blank=True, default="")
     whatsapp_number = models.CharField(max_length=20, blank=True, default="")
     official_email = models.EmailField(blank=True, default="")
+    hospital_image_url = models.URLField(max_length=600, blank=True, default="")
     google_maps_embed_url = models.URLField(max_length=600, blank=True, default="")
     google_review_url = models.URLField(max_length=500, blank=True, default="")
     working_hours_text = models.CharField(max_length=200, default="24x7 Emergency Services")

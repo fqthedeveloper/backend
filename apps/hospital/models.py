@@ -150,6 +150,36 @@ class DoctorBlockedDate(TimeStampedUUIDModel):
         ]
 
 
+class DoctorAvailabilityRequest(TimeStampedUUIDModel):
+    class RequestType(models.TextChoices):
+        LEAVE = "LEAVE", "Leave Request"
+        EMERGENCY = "EMERGENCY", "Emergency Request"
+
+    class Status(models.TextChoices):
+        PENDING = "PENDING", "Pending"
+        APPROVED = "APPROVED", "Approved"
+        REJECTED = "REJECTED", "Rejected"
+
+    doctor = models.ForeignKey(Doctor, on_delete=models.CASCADE, related_name="availability_requests")
+    request_type = models.CharField(max_length=12, choices=RequestType.choices)
+    start_date = models.DateField(db_index=True)
+    end_date = models.DateField(db_index=True)
+    reason = models.CharField(max_length=500)
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.PENDING)
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="reviewed_availability_requests",
+    )
+    admin_notes = models.CharField(max_length=500, blank=True, default="")
+
+    class Meta:
+        db_table = "hospital_doctor_availability_request"
+        ordering = ["-created_at"]
+
+
 class Appointment(TimeStampedUUIDModel):
     class Status(models.TextChoices):
         PENDING = "PENDING", "Pending"

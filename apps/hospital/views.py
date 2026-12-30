@@ -28,6 +28,7 @@ from .models import (
     BlogCategory,
     Department,
     Doctor,
+    DoctorAvailabilityRequest,
     DoctorBlockedDate,
     DoctorSchedule,
     Enquiry,
@@ -54,6 +55,7 @@ from .serializers import (
     DepartmentAdminSerializer,
     DepartmentPublicSerializer,
     DoctorAdminSerializer,
+    DoctorAvailabilityRequestSerializer,
     DoctorBlockedDateSerializer,
     DoctorPublicSerializer,
     DoctorScheduleSerializer,
@@ -134,7 +136,7 @@ def _compute_slots_for_date(doctor: Doctor, target_date) -> dict:
             "reason": "No consultation schedule configured for this day.",
         }
 
-    booked_times = set(
+    booked_times = list(
         Appointment.objects.filter(
             doctor=doctor,
             appointment_date=target_date,
@@ -150,8 +152,8 @@ def _compute_slots_for_date(doctor: Doctor, target_date) -> dict:
             continue
         cur = datetime.combine(target_date, sched.start_time)
         end_dt = datetime.combine(target_date, sched.end_time)
-        step = timedelta(minutes=max(5, sched.slot_duration_minutes))
-        while cur + step <= end_dt:
+        duration = timedelta(minutes=max(5, sched.slot_duration_minutes))
+        while cur + duration <= end_dt:
             slot_t: time = cur.time()
             in_break = bool(
                 sched.break_start
@@ -159,15 +161,27 @@ def _compute_slots_for_date(doctor: Doctor, target_date) -> dict:
                 and sched.break_start <= slot_t < sched.break_end
             )
             is_past = target_date == today and slot_t <= now_time
-            if not in_break and not is_past:
+            overlaps_booking = False
+            for booked_time in booked_times:
+                if isinstance(booked_time, datetime):
+                    booked_t = booked_time.time()
+                else:
+                    booked_t = booked_time
+                booked_start = datetime.combine(target_date, booked_t)
+                booked_end = booked_start + duration
+                if cur < booked_end and cur + duration > booked_start:
+                    overlaps_booking = True
+                    break
+            if not in_break and not is_past and not overlaps_booking:
                 slots.append(
                     {
                         "time": slot_t.strftime("%H:%M"),
-                        "label": cur.strftime("%I:%M %p"),
-                        "available": slot_t not in booked_times,
+                        "label": f"{cur.strftime('%I:%M %p')} - {(cur + duration).strftime('%I:%M %p')}",
+                        "end_time": (cur + duration).strftime("%H:%M"),
+                        "available": True,
                     }
                 )
-            cur += step
+            cur += duration
 
     return {"date": str(target_date), "blocked": False, "slots": slots, "reason": ""}
 
@@ -703,6 +717,12 @@ class AdminDoctorListCreateView(AuditedListCreateAPIView):
             self.required_permission = ["doctors.manage", "doctors.view"]
         return super().get_permissions()
 
+    def get_queryset(self):
+        qs = super().get_queryset()
+        if not _user_has_perm(self.request.user, "doctors.manage"):
+            qs = qs.filter(user_account=self.request.user)
+        return qs
+
 
 class AdminDoctorDetailView(AuditedRetrieveUpdateDestroyAPIView):
     queryset = Doctor.objects.all()
@@ -790,6 +810,51 @@ class AdminDoctorBlockedDateDetailView(AuditedRetrieveUpdateDestroyAPIView):
         if not _user_has_perm(self.request.user, "doctors.manage"):
             qs = qs.filter(doctor__user_account=self.request.user)
         return qs
+
+
+class AdminDoctorAvailabilityRequestListCreateView(AuditedListCreateAPIView):
+    serializer_class = DoctorAvailabilityRequestSerializer
+    permission_classes = [HasRBACPermission]
+    required_permission = ["doctors.manage", "doctors.schedule_own"]
+    audit_module = "doctors"
+    pagination_class = None
+
+    def get_queryset(self):
+        user = self.request.user
+        qs = DoctorAvailabilityRequest.objects.select_related("doctor", "reviewed_by").all()
+        if not _user_has_perm(user, "doctors.manage"):
+            qs = qs.filter(doctor__user_account=user)
+        doc_id = self.request.query_params.get("doctor")
+        if doc_id:
+            qs = qs.filter(doctor_id=doc_id)
+        return qs
+
+    def perform_create(self, serializer):
+        doctor = serializer.validated_data["doctor"]
+        if not _user_has_perm(self.request.user, "doctors.manage") and doctor.user_account_id != self.request.user.id:
+            raise PermissionDenied("You can only submit requests for your own schedule.")
+        super().perform_create(serializer)
+
+
+class AdminDoctorAvailabilityRequestDetailView(AuditedRetrieveUpdateDestroyAPIView):
+    serializer_class = DoctorAvailabilityRequestSerializer
+    permission_classes = [HasRBACPermission]
+    required_permission = ["doctors.manage", "doctors.schedule_own"]
+    audit_module = "doctors"
+
+    def get_queryset(self):
+        qs = DoctorAvailabilityRequest.objects.select_related("doctor", "reviewed_by").all()
+        if not _user_has_perm(self.request.user, "doctors.manage"):
+            qs = qs.filter(doctor__user_account=self.request.user)
+        return qs
+
+    def perform_update(self, serializer):
+        instance = serializer.instance
+        if _user_has_perm(self.request.user, "doctors.manage") and "status" in serializer.validated_data:
+            serializer.validated_data["reviewed_by"] = self.request.user
+        elif instance.status != "PENDING" and "status" in serializer.validated_data:
+            raise PermissionDenied("A reviewed request cannot be changed.")
+        super().perform_update(serializer)
 
 
 class AdminAppointmentListView(generics.ListAPIView):

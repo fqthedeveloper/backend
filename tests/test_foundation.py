@@ -82,29 +82,15 @@ def test_dual_identifier_password_and_otp_login():
     )
     assert bad.status_code == 401
 
-    # First-time password login requires both email and mobile verification.
+    # Valid password login succeeds directly, even on the first login.
     first_login = client.post(
         "/api/auth/staff/login/password/",
         {"email": "content@suyog.test", "mobile": "9822001122", "password": "StrongPassword!123"},
         format="json",
     )
     assert first_login.status_code == 200
-    assert first_login.data["mfa_required"] is True
-    group_id = first_login.data["challenge_group_id"]
-    dev_codes = first_login.data["dev_otp_codes"]
-
-    # Verify both identifiers once.
-    otp_verify = client.post(
-        "/api/auth/staff/login/otp/verify/",
-        {
-            "challenge_group_id": group_id,
-            "email_otp": dev_codes["email"],
-            "mobile_otp": dev_codes["sms"],
-        },
-        format="json",
-    )
-    assert otp_verify.status_code == 200
-    assert "access" in otp_verify.data
+    assert "access" in first_login.data
+    assert "mfa_choice_required" not in first_login.data
 
     # Subsequent password login succeeds without OTP.
     ok = client.post(
@@ -116,17 +102,6 @@ def test_dual_identifier_password_and_otp_login():
     assert "access" in ok.data
     assert "mfa_required" not in ok.data
 
-    # Reusing consumed OTP fails
-    reuse = client.post(
-        "/api/auth/staff/login/otp/verify/",
-        {
-            "challenge_group_id": group_id,
-            "email_otp": dev_codes["email"],
-            "mobile_otp": dev_codes["sms"],
-        },
-        format="json",
-    )
-    assert reuse.status_code == 400
 
 
 @pytest.mark.django_db
@@ -154,7 +129,7 @@ def test_privileged_role_does_not_require_repeated_mfa():
 
 
 @pytest.mark.django_db
-def test_wrong_password_requests_otp_and_resets_failure_count():
+def test_three_wrong_passwords_request_otp_and_reset_failure_count():
     call_command("seed_rbac")
     user = User.objects.create_user(
         email="reception@suyog.test",
@@ -167,20 +142,32 @@ def test_wrong_password_requests_otp_and_resets_failure_count():
     UserRole.objects.create(user=user, role=Role.objects.get(code="RECEPTIONIST"), is_primary=True)
 
     client = APIClient()
-    wrong = client.post(
-        "/api/auth/staff/login/password/",
-        {"email": "reception@suyog.test", "mobile": "9822003344", "password": "WrongPassword!123"},
+    for attempt in range(3):
+        wrong = client.post(
+            "/api/auth/staff/login/password/",
+            {"email": "reception@suyog.test", "mobile": "9822003344", "password": "WrongPassword!123"},
+            format="json",
+        )
+        if attempt < 2:
+            assert wrong.status_code == 401
+        else:
+            assert wrong.status_code == 200
+            assert wrong.data["mfa_choice_required"] is True
+
+    otp_request = client.post(
+        "/api/auth/staff/login/otp/request/",
+        {"email": "reception@suyog.test", "mobile": "9822003344", "channel": "EMAIL"},
         format="json",
     )
-    assert wrong.status_code == 200
-    assert wrong.data["mfa_required"] is True
+    assert otp_request.status_code == 200
+    group_id = otp_request.data["challenge_group_id"]
+    dev_codes = otp_request.data["dev_otp_codes"]
 
     verify = client.post(
         "/api/auth/staff/login/otp/verify/",
         {
-            "challenge_group_id": wrong.data["challenge_group_id"],
-            "email_otp": wrong.data["dev_otp_codes"]["email"],
-            "mobile_otp": wrong.data["dev_otp_codes"]["sms"],
+            "challenge_group_id": group_id,
+            "email_otp": dev_codes["email"],
         },
         format="json",
     )
